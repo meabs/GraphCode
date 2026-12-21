@@ -2,9 +2,11 @@
 // a repo, along with the import statements of each file. Matching those imports
 // to the packages other repos provide tells us who uses what, across repos.
 //
-// This is name-based, so it is best effort. Supported: JS/TS, Python, Go, Rust.
+// That is name-based, so it is best effort. Supported: JS/TS, Python, Go, Rust.
+// Where a repo was indexed with SCIP, the compiler's own answer is used instead.
 import path from 'node:path';
 import { DB_PATH, openReadOnly } from './bundle.js';
+import { samePackage } from './overlay.js';
 
 const LANG = {
   javascript: 'js', typescript: 'js', jsx: 'js', tsx: 'js', svelte: 'js', vue: 'js', astro: 'js',
@@ -101,37 +103,66 @@ export function refMatches(name, kind, symbol, bindings) {
   return bindings.names.has(owner);
 }
 
+const MANAGER_LANG = { npm: 'js', python: 'python', gomod: 'go', cargo: 'rust' };
+
+/** What a compiler index says this repo uses from `packages`; null if it has no such index. */
+function exactRefs(db, packages) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'graphcode_refs'").get()) return null;
+  const pairs = db.prepare('SELECT DISTINCT manager, pkg FROM graphcode_refs').all().filter(({ manager, pkg }) =>
+    packages.some((p) => p.lang === MANAGER_LANG[manager] && samePackage(manager, pkg, p.name)));
+  const rows = db.prepare('SELECT file, line, text, kind, from_name, member FROM graphcode_refs WHERE manager = ? AND pkg = ? ORDER BY file, line');
+  return pairs.flatMap(({ manager, pkg }) => rows.all(manager, pkg));
+}
+
 /** Files in `consumer` that import any of `packages`. */
 export function dependentFiles(consumer, packages) {
   const db = openReadOnly(path.join(consumer.root, DB_PATH));
   try {
-    return [...bindingsByFile(db, packages).keys()].sort();
+    return [...new Set([...bindingsByFile(db, packages).keys(), ...(exactRefs(db, packages) ?? []).map((r) => r.file)])].sort();
   } finally {
     db.close();
   }
 }
 
-/** Uses in `consumer` of `symbol`, which is defined by a repo providing `packages`. */
+/**
+ * Uses in `consumer` of `symbol`, which is defined by a repo providing `packages`.
+ * `symbol` may name its owner, as in Ledger.add.
+ */
 export function usagesIn(consumer, packages, symbol) {
+  const wanted = symbol.split(/\.|::|#/).filter(Boolean);
+  const name = wanted.at(-1);
   const db = openReadOnly(path.join(consumer.root, DB_PATH));
   try {
+    const usages = new Map();
+    const add = (use) => {
+      const key = `${use.file}:${use.line}:${use.kind}:${use.member}`;
+      if (!usages.has(key)) usages.set(key, use);
+    };
+    const exact = exactRefs(db, packages);
+    for (const r of exact ?? []) {
+      const member = r.member.split('.');
+      if (member.at(-1) !== name || (wanted.length > 1 && member.length > 1 && member.at(-2) !== wanted.at(-2))) continue;
+      add({ file: r.file, line: r.line, kind: r.kind, from: r.from_name, member: r.member, exact: true });
+    }
+
+    // A compiler's answer for a name on a line, whatever it was, beats a guess.
+    const answered = exact && db.prepare('SELECT 1 FROM graphcode_refs WHERE file = ? AND line = ? AND (text = ? OR member = ?) LIMIT 1');
+    const guess = (file, line, kind, from, text) => {
+      if (!answered?.get(file, line, text, name)) add({ file, line, kind, from, member: name, exact: false });
+    };
     const refs = db.prepare(`
       SELECT u.reference_name AS ref, u.reference_kind AS kind, u.line, n.name AS from_name, n.kind AS from_kind
       FROM unresolved_refs u LEFT JOIN nodes n ON n.id = u.from_node_id
       WHERE u.file_path = ? AND u.reference_kind <> 'imports' ORDER BY u.line`);
-    const usages = [];
-    for (const [file, bindings] of [...bindingsByFile(db, packages)].sort(([a], [b]) => (a < b ? -1 : 1))) {
-      const seen = new Set();
-      const add = (line, kind, from) => {
-        const key = `${line}:${kind}`;
-        if (!seen.has(key)) { seen.add(key); usages.push({ file, line, kind, from }); }
-      };
-      for (const i of bindings.imports) if (i.originals.includes(symbol)) add(i.line, 'imports', null);
+    for (const [file, bindings] of bindingsByFile(db, packages)) {
+      // An import can span lines, and the compiler reports the line of the name itself.
+      const imported = exact?.some((r) => r.file === file && r.kind === 'imports' && r.member === name);
+      for (const i of bindings.imports) if (!imported && i.originals.includes(name)) guess(file, i.line, 'imports', null, name);
       for (const r of refs.iterate(file)) {
-        if (refMatches(r.ref, r.kind, symbol, bindings)) add(r.line, r.kind, r.from_kind === 'file' ? null : r.from_name);
+        if (refMatches(r.ref, r.kind, name, bindings)) guess(file, r.line, r.kind, r.from_kind === 'file' ? null : r.from_name, r.ref.split(/\.|::/).at(-1));
       }
     }
-    return usages;
+    return [...usages.values()].sort((a, b) => (a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1));
   } finally {
     db.close();
   }

@@ -69,7 +69,7 @@ export const TOOLS = {
       return repos.map((r) => {
         const names = [...new Set(r.meta.packages.map((p) => p.name))];
         const shown = names.slice(0, 5).join(', ') + (names.length > 5 ? ` +${names.length - 5} more` : '');
-        return `${snapshot(r)} ${r.meta.files} files, ${r.meta.symbols} symbols, ${r.meta.languages.join('/')}` +
+        return `${snapshot(r)} ${r.meta.files} files, ${r.meta.symbols} symbols, ${r.meta.languages.join('/')}${r.meta.exact ? `, exact links in ${r.meta.exact.files} files` : ''}` +
           (names.length ? `; provides ${shown}` : '');
       }).join('\n');
     },
@@ -143,8 +143,8 @@ export const TOOLS = {
   },
 
   cross_repo_usages: {
-    description: 'Find where OTHER repos use a symbol from this repo, before changing a shared API. Leave symbol out to list dependent repos. Name-based: JS/TS, Python, Go, Rust.',
-    input: { repo, symbol: symbol.optional(), limit: limit(50) },
+    description: 'Find where OTHER repos use a symbol from this repo, before changing a shared API. Leave symbol out to list dependent repos. JS/TS, Python, Go, Rust.',
+    input: { repo, symbol: symbol.optional().describe('Function, class, or Class.method'), limit: limit(50) },
     async run(ctx, a) {
       const target = resolveRepo(ctx, a.repo);
       const { packages } = target.meta;
@@ -165,12 +165,15 @@ export const TOOLS = {
         db.close();
       }
       if (!defined) return `${target.id} does not define "${name}". Use search to find the right name.`;
-      const all = others.flatMap((r) => usagesIn(r, packages, name).map((u) => ({ ...u, repo: r })));
+      const all = others.flatMap((r) => usagesIn(r, packages, a.symbol).map((u) => ({ ...u, repo: r })));
       if (!all.length) return `No use of ${name} found outside ${target.id}. ${checked}`;
       const repos = new Set(all.map((u) => u.repo.id)).size;
-      const lines = all.slice(0, a.limit).map((u) => `${u.repo.id} ${u.file}:${u.line} ${u.kind}${u.from ? ` in ${u.from}` : ''}`);
+      const guessed = all.filter((u) => !u.exact).length;
+      const mixed = guessed > 0 && guessed < all.length;
+      const lines = all.slice(0, a.limit).map((u) => `${u.repo.id} ${u.file}:${u.line} ${u.kind}${u.from ? ` in ${u.from}` : ''}${u.member !== name && u.exact ? ` [${u.member}]` : ''}${mixed && !u.exact ? ' (by name)' : ''}`);
       if (all.length > a.limit) lines.push(`... ${all.length - a.limit} more; raise limit to see them`);
-      return `${all.length} use(s) of ${name} in ${repos} repo(s). ${checked}\n${lines.join('\n')}`;
+      const basis = guessed === 0 ? 'All confirmed by a compiler index.' : guessed === all.length ? 'All matched by name, so check them.' : `${guessed} matched by name only, marked "(by name)".`;
+      return `${all.length} use(s) of ${name} in ${repos} repo(s). ${checked} ${basis}\n${lines.join('\n')}`;
     },
   },
 };
