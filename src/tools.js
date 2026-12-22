@@ -5,7 +5,7 @@ import { z } from 'zod';
 import path from 'node:path';
 import { DB_PATH, openReadOnly } from './bundle.js';
 import { runEngine } from './engine.js';
-import { dependentFiles, descendantsOf, usagesIn } from './links.js';
+import { dependentFiles, subclassesOf, usagesIn } from './links.js';
 import { outline, TEST } from './outline.js';
 
 const repo = z.string().optional().describe('Repo id, e.g. acme/payments. Optional if there is only one, or a default is set.');
@@ -143,10 +143,10 @@ export const TOOLS = {
   },
 
   cross_repo_usages: {
-    description: 'Find where OTHER repos use this repo, before changing a shared API. With symbol: every use of it. Without: everything they use, in one call. kind narrows it, e.g. extends for all subclasses. JS/TS, Python, Go, Rust.',
+    description: 'Find where OTHER repos use this repo, before changing a shared API. With symbol: every use of it. Without: everything they use, in one call. kind narrows it. For subclasses, name the base class and use kind extends: one call finds the whole family, however many levels down. JS/TS, Python, Go, Rust.',
     input: {
       repo,
-      symbol: symbol.optional().describe('Function, class, or Class.method. Leave out for everything.'),
+      symbol: symbol.optional().describe('Function, class, or Class.method. With kind extends, the topmost base class, e.g. Widget. Leave out for everything, which is long for a big repo.'),
       kind: z.enum(['calls', 'extends', 'references', 'imports']).optional(),
       include_tests: z.boolean().default(false).describe('Also list uses in tests, examples and docs'),
       limit: limit(60),
@@ -168,7 +168,8 @@ export const TOOLS = {
       if (name && !defined.has(name)) return `${target.id} does not define "${name}". Use search to find the right name.`;
 
       const kinds = { calls: ['calls', 'instantiates', 'decorates'], extends: ['extends', 'implements'] }[a.kind] ?? [a.kind];
-      const found = others.flatMap((r) => usagesIn(r, packages, { symbol: a.symbol, defined }).map((u) => ({ ...u, repo: r })))
+      const family = a.kind === 'extends' && subclassesOf(target, others, name);
+      const found = family ? family.subclasses : others.flatMap((r) => usagesIn(r, packages, { symbol: a.symbol, defined }).map((u) => ({ ...u, repo: r })))
         .filter((u) => !a.kind || kinds.includes(u.kind));
       const all = a.include_tests ? found : found.filter((u) => !TEST.test(u.file));
       const hidden = found.length - all.length;
@@ -186,13 +187,9 @@ export const TOOLS = {
       let lines;
       let unit = 'use(s)';
       if (a.kind === 'extends') {
-        lines = all.flatMap((u) => [
-          `${u.repo.id} ${u.file}:${u.line} ${u.from ?? '(anonymous)'} extends ${u.member}${mark(u)}`,
-          ...(u.from ? descendantsOf(u.repo, u.file, u.from) : []).filter((d) => a.include_tests || !TEST.test(d.file))
-            .map((d) => `${u.repo.id} ${d.file}:${d.line} ${d.name} extends ${d.parent}, so indirectly ${u.member}${mark(u)}`),
-        ]);
-        lines = [...new Set(lines)];
-        unit = 'direct subclass(es)';
+        lines = all.map((u) => `${u.repo.id} ${u.file}:${u.line} ${u.name} extends ${u.parent}${u.root === u.parent ? '' : `, so indirectly ${u.root}`}${mark(u)}`);
+        if (name && family.roots.length > 1) notes.push(`${target.id} has ${family.roots.length} classes named ${name}, and this covers them all: ${family.roots.map((r) => r.file).join(', ')}.`);
+        unit = 'subclass(es)';
       } else if (name) {
         lines = all.map((u) => `${u.repo.id} ${u.file}:${u.line} ${u.kind}${u.from ? ` in ${u.from}` : ''}${u.member !== name ? ` [${u.member}]` : ''}${mark(u)}`);
       } else {

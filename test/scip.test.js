@@ -169,7 +169,7 @@ def go():
   const ask = (args) => callTool({ store }, 'cross_repo_usages', { repo: 'lib', ...args });
 
   const subclasses = await ask({ kind: 'extends' });
-  assert.match(subclasses, /1 direct subclass.*1 more in tests/);
+  assert.match(subclasses, /2 subclass.*1 more in tests/);
   assert.match(subclasses, /a\.py:5 Special extends Cart/);
   assert.match(subclasses, /a\.py:9 Extra extends Special, so indirectly Cart/);
   assert.doesNotMatch(subclasses, /FakeLedger/);
@@ -181,6 +181,42 @@ def go():
   assert.match(everything, /^Cart \(1\): subs subs\/a\.py:5 extends in Special/m);
   assert.doesNotMatch(everything, /nonsense|ValueError/, 'names lib does not define are not its symbols');
   store.drop('subs');
+});
+
+test('subclasses are found through the repo\'s own subclasses, other repos, and past namesakes', async () => {
+  const dirs = Object.fromEntries(['base', 'mid', 'end'].map((n) => [n, path.join(tmp, `family-${n}`)]));
+  const make = (name, files) => Object.entries(files).forEach(([f, text]) => write(dirs[name], f, text));
+  make('base', {
+    'setup.cfg': '[metadata]\nname = family-base\n',
+    'fam/__init__.py': '',
+    'fam/forms.py': 'class Widget:\n    pass\n\n\nclass Input(Widget):\n    pass\n\n\nclass Text(Input):\n    pass\n',
+    'fam/models.py': 'class Column:\n    pass\n\n\nclass Text(Column):\n    pass\n',
+    'tests/test_x.py': 'class Widget:\n    pass\n',
+  });
+  const MID = 'from fam.forms import Text\n\n\nclass Slug(Text):\n    pass\n';
+  const DB = 'from fam.models import Text\n\n\nclass Body(Text):\n    pass\n';
+  make('mid', { 'mid/__init__.py': '', 'mid/w.py': MID, 'mid/db.py': DB });
+  make('end', { 'end/__init__.py': '', 'end/w.py': 'from mid.w import Slug\n\n\nclass Fancy(Slug):\n    pass\n' });
+  const sym = (m) => `scip-python python family-base 1.0 \`fam.${m}\`/Text#`;
+  const index = path.join(tmp, 'family.scip');
+  fs.writeFileSync(index, Buffer.concat([
+    scip(dirs.mid, 'mid/w.py', [['import Text', 'Text', sym('forms')], ['class Slug(Text', 'Text', sym('forms')]], { source: MID }),
+    scip(dirs.mid, 'mid/db.py', [['import Text', 'Text', sym('models')], ['class Body(Text', 'Text', sym('models')]], { source: DB }),
+  ]));
+  await cli('index', dirs.base, '--repo', 'fam-base');
+  await cli('index', dirs.mid, '--repo', 'fam-mid', '--scip', index);
+  await cli('index', dirs.end, '--repo', 'fam-end');
+  assert.ok(store.get('fam-base').meta.packages.some((p) => p.name === 'family_base'), 'the name in setup.cfg counts');
+
+  const ask = (symbol) => callTool({ store }, 'cross_repo_usages', { repo: 'fam-base', symbol, kind: 'extends' });
+  const widgets = await ask('Widget');
+  assert.match(widgets, /2 subclass\(es\) of Widget in 2 repo/);
+  assert.match(widgets, /fam-mid mid\/w\.py:4 Slug extends Text, so indirectly Widget$/m);
+  assert.match(widgets, /fam-end end\/w\.py:4 Fancy extends Slug, so indirectly Widget \(by name\)/);
+  assert.doesNotMatch(widgets, /Body|classes named/, 'the other Text, and the Widget in tests, are different classes');
+  assert.match(await ask('Column'), /1 subclass[^]*Body extends Text, so indirectly Column/);
+  assert.match(await ask('Text'), /2 classes named Text/);
+  for (const n of ['base', 'mid', 'end']) store.drop(`fam-${n}`);
 });
 
 test('files changed since the SCIP index was built keep their guessed links', async () => {

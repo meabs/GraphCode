@@ -6,6 +6,7 @@
 // Where a repo was indexed with SCIP, the compiler's own answer is used instead.
 import path from 'node:path';
 import { DB_PATH, openReadOnly } from './bundle.js';
+import { TEST } from './outline.js';
 import { samePackage } from './overlay.js';
 
 const LANG = {
@@ -110,7 +111,7 @@ function exactRefs(db, packages) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'graphcode_refs'").get()) return null;
   const pairs = db.prepare('SELECT DISTINCT manager, pkg FROM graphcode_refs').all().filter(({ manager, pkg }) =>
     packages.some((p) => p.lang === MANAGER_LANG[manager] && samePackage(manager, pkg, p.name)));
-  const rows = db.prepare('SELECT file, line, text, kind, from_name, member FROM graphcode_refs WHERE manager = ? AND pkg = ? ORDER BY file, line');
+  const rows = db.prepare('SELECT * FROM graphcode_refs WHERE manager = ? AND pkg = ? ORDER BY file, line');
   return pairs.flatMap(({ manager, pkg }) => rows.all(manager, pkg));
 }
 
@@ -145,7 +146,7 @@ export function usagesIn(consumer, packages, { symbol, defined }) {
       const member = r.member.split('.');
       if (r.kind === 'imports') imported.add(`${r.file} ${member.at(-1)}`);
       if (name && (member.at(-1) !== name || (wanted.length > 1 && member.length > 1 && member.at(-2) !== wanted.at(-2)))) continue;
-      add({ file: r.file, line: r.line, kind: r.kind, from: r.from_name, member: r.member, exact: true });
+      add({ file: r.file, line: r.line, kind: r.kind, from: r.from_name, member: r.member, module: r.module, exact: true });
     }
 
     // A compiler's answer for a name on a line, whatever it was, beats a guess.
@@ -174,17 +175,91 @@ export function usagesIn(consumer, packages, { symbol, defined }) {
   }
 }
 
-/** Classes in `consumer` that extend the class `name` in `file`, directly or not: a change to its base reaches them too. */
-export function descendantsOf(consumer, file, name) {
-  const db = openReadOnly(path.join(consumer.root, DB_PATH));
+const CLASS_LIKE = "('class', 'struct', 'interface', 'trait', 'enum', 'component', 'type_alias')";
+
+/** The classes of one repo, and who extends whom inside it. */
+function classesIn(repo) {
+  const db = openReadOnly(path.join(repo.root, DB_PATH));
   try {
-    return db.prepare(`
-      WITH RECURSIVE down(id, parent) AS (
-        SELECT id, NULL FROM nodes WHERE file_path = ? AND name = ? AND kind NOT IN ('file', 'import')
-        UNION SELECT e.source, e.target FROM edges e JOIN down d ON e.target = d.id WHERE e.kind IN ('extends', 'implements'))
-      SELECT DISTINCT n.file_path AS file, n.start_line AS line, n.name, p.name AS parent
-      FROM down d JOIN nodes n ON n.id = d.id JOIN nodes p ON p.id = d.parent ORDER BY file, line`).all(file, name);
+    const nodes = db.prepare(`SELECT id, file_path AS file, start_line AS line, name FROM nodes WHERE kind IN ${CLASS_LIKE}`).all();
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const children = new Map();
+    for (const e of db.prepare("SELECT source, target FROM edges WHERE kind IN ('extends', 'implements')").iterate()) {
+      if (!byId.has(e.source) || !byId.has(e.target)) continue;
+      children.set(e.target, [...(children.get(e.target) ?? []), byId.get(e.source)]);
+    }
+    return { byName: Map.groupBy(nodes, (n) => n.name), children };
   } finally {
     db.close();
   }
+}
+
+/** Whether a compiler's module name, such as django.forms.widgets, means this file. */
+function isModule(module, file) {
+  const parts = (text) => text.split(/[./]/).filter((p) => p && p !== '__init__').join('/');
+  return `/${parts(file.replace(/\.\w+$/, ''))}`.endsWith(`/${parts(module.replace(/\/?__init__:?$/, ''))}`);
+}
+
+/**
+ * Every class in `others` that extends the class `name` of `target`, or any class
+ * of `target` when there is no name. Follows subclasses inside each repo, and from
+ * repo to repo, so a class counts even if every step between is somewhere else.
+ */
+export function subclassesOf(target, others, name) {
+  const graphs = new Map();
+  const graphOf = (repo) => graphs.get(repo.id) ?? graphs.set(repo.id, classesIn(repo)).get(repo.id);
+  const candidates = name ? graphOf(target).byName.get(name) ?? [] : [...graphOf(target).byName.values()].flat();
+  // Stand-ins that the target's own tests define are not its API.
+  const shipped = candidates.filter((n) => !TEST.test(n.file));
+  const roots = shipped.length ? shipped : candidates;
+  const found = new Map();
+  const reached = new Set();
+  const queue = [];
+  const reach = (repo, node, info) => {
+    const id = `${repo.id} ${node.id}`;
+    if (reached.has(id)) return;
+    reached.add(id);
+    queue.push({ repo, node, ...info });
+  };
+  const report = (repo, use) => {
+    const key = `${repo.id} ${use.file} ${use.name} ${use.parent}`;
+    if (!found.has(key)) found.set(key, { repo, ...use });
+  };
+  for (const node of roots) reach(target, node, { exact: true, root: name });
+
+  const uses = new Map();
+  const usesOf = (provider, consumer) => {
+    const key = `${provider.id} ${consumer.id}`;
+    if (!uses.has(key)) {
+      const defined = new Set(graphOf(provider).byName.keys());
+      const all = usagesIn(consumer, provider.meta.packages, { defined }).filter((u) => u.kind === 'extends' || u.kind === 'implements');
+      uses.set(key, Map.groupBy(all, (u) => u.member.split('.').at(-1)));
+    }
+    return uses.get(key);
+  };
+
+  for (let at; (at = queue.shift());) {
+    const { repo, node, exact } = at;
+    for (const child of graphOf(repo).children.get(node.id) ?? []) {
+      const root = at.root ?? node.name;
+      if (repo.id !== target.id) report(repo, { file: child.file, line: child.line, name: child.name, parent: node.name, root, exact });
+      reach(repo, child, { exact, root: repo.id === target.id ? at.root : root });
+    }
+    if (!repo.meta.packages.length) continue;
+    const namesakes = graphOf(repo).byName.get(node.name);
+    for (const other of others) {
+      if (other.id === repo.id) continue;
+      for (const use of usesOf(repo, other).get(node.name) ?? []) {
+        // Two classes can share a name. The compiler knows which module it meant.
+        const meant = use.module ? namesakes.filter((n) => isModule(use.module, n.file)) : [];
+        if (meant.length && !meant.includes(node)) continue;
+        const info = { exact: exact && use.exact, root: at.root ?? node.name };
+        report(other, { file: use.file, line: use.line, name: use.from ?? '(anonymous)', parent: node.name, ...info });
+        const own = graphOf(other).byName.get(use.from)?.filter((n) => n.file === use.file) ?? [];
+        for (const n of own) reach(other, n, info);
+      }
+    }
+  }
+  const text = (s) => `${s.repo.id} ${s.file}`;
+  return { roots, subclasses: [...found.values()].sort((a, b) => (text(a) === text(b) ? a.line - b.line : text(a) < text(b) ? -1 : 1)) };
 }

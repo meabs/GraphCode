@@ -79,7 +79,7 @@ export function applyScip(db, root, scipFiles, packages) {
   const repoRoot = fs.realpathSync(root);
   const stats = { files: 0, stale: [], confirmed: 0, added: 0, removed: 0 };
   db.exec(`CREATE TABLE graphcode_refs (file TEXT NOT NULL, line INTEGER NOT NULL, text TEXT NOT NULL, kind TEXT NOT NULL,
-    from_name TEXT, manager TEXT NOT NULL, pkg TEXT NOT NULL, member TEXT NOT NULL)`);
+    from_name TEXT, manager TEXT NOT NULL, pkg TEXT NOT NULL, member TEXT NOT NULL, module TEXT NOT NULL)`);
 
   const known = new Set(db.prepare('SELECT path FROM files').all().map((r) => r.path));
   const nodesIn = db.prepare('SELECT id, kind, name, qualified_name, start_line, end_line FROM nodes WHERE file_path = ?');
@@ -147,7 +147,7 @@ export function applyScip(db, root, scipFiles, packages) {
   const removeLoose = db.prepare('DELETE FROM unresolved_refs WHERE id = ?');
   const confirm = db.prepare("UPDATE edges SET provenance = 'scip' WHERE id = ?");
   const addLink = db.prepare("INSERT OR IGNORE INTO edges (source, target, kind, line, col, provenance) VALUES (?, ?, ?, ?, ?, 'scip')");
-  const addRef = db.prepare('INSERT INTO graphcode_refs VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  const addRef = db.prepare('INSERT INTO graphcode_refs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
   const tail = (ref) => ref.split(/\.|::/).at(-1);
 
   for (const [file, occurrences] of docs) {
@@ -178,7 +178,7 @@ export function applyScip(db, root, scipFiles, packages) {
         const member = memberPath(external).join('.');
         if (seen.has(member)) continue;
         seen.add(member);
-        addRef.run(file, line, text, kindOf(o), source.kind === 'file' ? null : source.name, external.manager, external.pkg, member);
+        addRef.run(file, line, text, kindOf(o), source.kind === 'file' ? null : source.name, external.manager, external.pkg, member, namespaceOf(external));
       }
       if (importing) continue; // the import itself is linked file to file, which guessing gets right
 

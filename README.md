@@ -66,8 +66,10 @@ Ask what the other repos use:
 ```bash
 graphcode usages                     # everything they use from this repo
 graphcode usages Ledger.add          # every use of one symbol
-graphcode usages --kind extends      # every subclass, direct or not
+graphcode usages Widget --kind extends   # every subclass of one class, however many levels down
 ```
+
+Subclasses are followed through this repo's own classes and through other repos in the store. A step that goes through a package you have not indexed cannot be seen.
 
 Uses in tests, examples and docs are counted but not listed. Add `--tests` to list them.
 
@@ -135,12 +137,14 @@ No real difference. Every run changed every place it had to. One run without the
 
 | Question | Files | Files + graph | Graph, no checkout |
 |---|---|---|---|
-| Who calls `Paginator.get_page`? | 40,559 | 35,853 | 21,353 |
-| Which Wagtail classes subclass a Django widget? | 32,781 | 108,587 | 121,832 |
-| Which methods override the list view's `get_queryset`? | 79,626 | 105,935 | 102,463 |
-| How does a page request become a page? | 74,887 | 132,263 | 129,297 |
-| **Average** | 56,963 | 95,659 | 93,736 |
-| **Average cost** | $0.090 | $0.104 | $0.116 |
+| Who calls `Paginator.get_page`? | 40,566 | 39,270 | 96,641 |
+| Which Wagtail classes subclass a Django widget? | 47,906 | 66,483 | 64,375 |
+| Which methods override the list view's `get_queryset`? | 109,776 | 102,338 | 77,529 |
+| How does a page request become a page? | 88,849 | 146,160 | 138,579 |
+| **Average** | 71,774 | 88,563 | 94,281 |
+| **Average cost** | $0.103 | $0.099 | $0.101 |
+
+The subclass lookup was improved after a first run of these four, in which the Django widget question cost $0.089 with the graph and $0.153 with no checkout. It now costs $0.067 and $0.074, against $0.078 with files alone. Costs for unchanged questions moved by up to a third between runs, and more with no checkout, so read small gaps as level.
 
 **Questions across ten smaller repos** in Python and Go. The first five are the ones `cross_repo_usages` was improved for. The second five were written afterwards and nothing was tuned for them.
 
@@ -175,7 +179,7 @@ What we take from this:
 - "Who calls this?" across repos is where the graph pays, on small and large repos.
 - It works with nothing checked out. Plain file tools cannot do that at all, and it is the strongest reason to use this.
 - With every repo already on disk, a good model searching text does as well on changes.
-- Subclass questions go badly when the base is a whole family. Asking for subclasses of `Widget` does not include subclasses of Django's own `TextInput`, so the agent asks class by class.
+- Subclass questions cost about the same either way when the base is a large family like Django's widgets. The agent gets the list in one call, then often searches the files to check it.
 - "What does X use from Y?" is one text search when X is on disk. Uses that appear only in type hints can also be missing from the graph.
 - These are small tests: one model, three tries each, and well-known projects the model has seen before.
 

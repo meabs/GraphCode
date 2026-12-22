@@ -84,6 +84,10 @@ export function detectPackages(root, files) {
     if (cargo) add('rust', tomlName(cargo, ['package'])?.replace(/-/g, '_'));
     const py = read(dir, 'pyproject.toml');
     if (py) add('python', tomlName(py, ['project', 'tool.poetry'])?.replace(/[-.]/g, '_').toLowerCase());
+    // Older Python projects keep the name in setup.cfg or setup.py.
+    const old = read(dir, 'setup.cfg')?.match(/^\[metadata\][^[]*?^name\s*=\s*([\w.-]+)\s*$/m) ??
+      read(dir, 'setup.py')?.match(/\bsetup\([^]*?\bname\s*=\s*["']([\w.-]+)["']/);
+    if (old) add('python', old[1].replace(/[-.]/g, '_').toLowerCase());
   }
   // The importable name is the package folder, which may differ from the project name.
   for (const f of files) {
