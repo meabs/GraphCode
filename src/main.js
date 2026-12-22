@@ -26,7 +26,9 @@ Ask it something
   graphcode callers|callees|impact <name>
   graphcode read <file>               a file from a published repo
   graphcode tests <file...>           tests affected by changing these files
-  graphcode usages [name]             where other repos use this repo's symbols
+  graphcode usages [name]             where other repos use this symbol, or anything here
+      --kind extends|calls|...        only this kind of use
+      --tests                         include tests, examples and docs
 
 Serve it to agents (MCP)
   graphcode mcp                       over stdio, for this machine
@@ -82,6 +84,7 @@ async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      kind: { type: 'string' }, tests: { type: 'boolean' },
       scip: { type: 'string', multiple: true }, repo: { type: 'string' }, store: { type: 'string' }, server: { type: 'string' },
       source: { type: 'boolean' }, file: { type: 'string' }, depth: { type: 'string' }, host: { type: 'string' }, port: { type: 'string' },
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
@@ -117,7 +120,7 @@ async function main() {
     case 'callers': case 'callees': case 'impact':
       return ask('trace', { symbol: need('name'), direction: command, repo: here(), file: values.file, depth: values.depth && Number(values.depth) });
     case 'tests': need('file'); return ask('affected_tests', { files: rest, repo: here() });
-    case 'usages': return ask('cross_repo_usages', { symbol: rest[0], repo: here() });
+    case 'usages': return ask('cross_repo_usages', { symbol: rest[0], repo: here(), kind: values.kind, include_tests: values.tests });
     case 'mcp': return serveStdio({ store, defaultRepo: here() });
     case 'serve': {
       const host = values.host ?? '127.0.0.1';

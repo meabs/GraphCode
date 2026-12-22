@@ -92,7 +92,7 @@ test('cross-repo usages follow import aliases and ignore same-named functions', 
   const out = await callTool({ store }, 'cross_repo_usages', { symbol: 'charge', repo: 'acme/billing' });
   assert.match(out, /acme\/shop src\/cart\.ts:2 calls in checkout/);
   assert.doesNotMatch(out, /other\.ts/);
-  assert.match(await callTool({ store }, 'cross_repo_usages', { repo: 'acme/billing' }), /acme\/shop.*1 file/);
+  assert.match(await callTool({ store }, 'cross_repo_usages', { repo: 'acme/billing' }), /Files importing it: acme\/shop 1\.\ncharge \(1\): acme\/shop src\/cart\.ts:2 calls in checkout/);
   assert.match(await callTool({ store }, 'cross_repo_usages', { repo: 'acme/billing', symbol: 'nope' }), /does not define/);
 });
 

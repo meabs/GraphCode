@@ -59,6 +59,18 @@ Pass `--scip` every time you index. Without it, the published graph goes back to
 
 Tried with scip-python, scip-typescript and scip-go. Other indexers write the same format, but have not been tested. Links between repos also need a language GraphCode knows: JavaScript, TypeScript, Python, Go or Rust.
 
+## Before you change a shared API
+
+Ask what the other repos use:
+
+```bash
+graphcode usages                     # everything they use from this repo
+graphcode usages Ledger.add          # every use of one symbol
+graphcode usages --kind extends      # every subclass, direct or not
+```
+
+Uses in tests, examples and docs are counted but not listed. Add `--tests` to list them.
+
 ## Share it with a team
 
 Run one server:
@@ -94,7 +106,7 @@ claude mcp add --transport http graphcode https://graph.example.com/mcp \
 | `symbol` | The source of one or more symbols, with callers and callees. |
 | `trace` | Callers, callees, or everything a change could affect. |
 | `search` | Where is a name defined, in any repo? |
-| `cross_repo_usages` | Which other repos use this function, and where? |
+| `cross_repo_usages` | What do other repos use from this one, and where? For one symbol or all of them, and optionally only calls or subclasses. |
 | `affected_tests` | Which tests could these changed files break? |
 | `read_file` | A source file from a repo that is not checked out. |
 | `list_repos` | What is in the store? |
@@ -103,38 +115,69 @@ The CLI has a command for each. Run `graphcode --help`.
 
 ## Does it save tokens?
 
-For finding who uses a function across repos, yes. For most other questions we tried, no.
+For finding who calls a function across repos, yes. For making code changes, and for most other questions we tried, no.
 
-We gave Claude Sonnet 5.6 the same questions in Claude Code, three times each: with plain file tools (Read, Grep, Glob), and with GraphCode added.
+We gave Claude Sonnet 5.6 the same work in Claude Code, three times each: with plain file tools, and with GraphCode added. All repos below were checked out side by side and indexed with SCIP. "No checkout" means the agent had the graph but none of the code.
 
-**Questions that span repos.** Ten Python and Go repos, indexed with SCIP. "No checkout" means the agent had the graph but none of the code. Average tokens per question:
+**Code changes across two large repos.** Django 6.1 and Wagtail 8.1, about 800,000 lines of Python. The agent edited a copy of both, and a script that does not use the graph checked every place that had to change, then imported both projects and rendered some widgets.
+
+| Change | Tokens, files | Tokens, graph | Cost, files | Cost, graph |
+|---|---|---|---|---|
+| Make an argument required, and fix every call | 56,965 | 63,139 | $0.080 | $0.069 |
+| Rename a method, and fix every call | 45,771 | 58,320 | $0.053 | $0.062 |
+| Add an argument to a widget method and its overrides | 179,754 | 167,328 | $0.271 | $0.266 |
+| Add an argument to a list view method and its overrides | 205,286 | 213,665 | $0.274 | $0.274 |
+| **Average** | 121,944 | 125,613 | $0.170 | $0.168 |
+
+No real difference. Every run changed every place it had to. One run without the graph also changed a method it should have left alone. Reading and editing files is most of the work, and the agent asked the graph anything in only 6 of its 12 runs.
+
+**Questions about the same two repos.** Average tokens:
 
 | Question | Files | Files + graph | Graph, no checkout |
 |---|---|---|---|
-| Who calls `escape()` in other repos? | 79,794 | 45,522 | 25,557 |
-| Who calls `FlagSet.Lookup` in another repo? | 36,926 | 19,949 | 19,774 |
-| Which classes subclass one from this repo? | 37,593 | 56,582 | 79,146 |
-| How does a page render, across three repos? | 37,537 | 58,064 | 48,515 |
-| How is a session cookie checked, across three repos? | 52,407 | 79,447 | 56,029 |
-| **Average** | 48,851 | 51,913 | 45,804 |
-| **Average cost** | $0.081 | $0.070 | $0.072 |
+| Who calls `Paginator.get_page`? | 40,559 | 35,853 | 21,353 |
+| Which Wagtail classes subclass a Django widget? | 32,781 | 108,587 | 121,832 |
+| Which methods override the list view's `get_queryset`? | 79,626 | 105,935 | 102,463 |
+| How does a page request become a page? | 74,887 | 132,263 | 129,297 |
+| **Average** | 56,963 | 95,659 | 93,736 |
+| **Average cost** | $0.090 | $0.104 | $0.116 |
 
-Answers with the graph named every fact we checked for. Answers from files alone named 97%.
+**Questions across ten smaller repos** in Python and Go. The first five are the ones `cross_repo_usages` was improved for. The second five were written afterwards and nothing was tuned for them.
 
-**Questions within one repo**, indexed without SCIP. Every answer named every fact:
+| Question | Files | Files + graph | Graph, no checkout |
+|---|---|---|---|
+| Who calls `escape()`? | 87,018 | 35,435 | 25,607 |
+| Who calls `FlagSet.Lookup`? | 36,555 | 23,054 | 18,916 |
+| Which classes subclass one from click? | 43,099 | 32,018 | 32,312 |
+| How does a page render? | 37,498 | 47,601 | 40,454 |
+| How is a session cookie checked? | 82,610 | 68,436 | 66,992 |
+| **Average of the first five** | 57,356 | 41,309 | 36,856 |
+| **Average cost** | $0.087 | $0.062 | $0.053 |
+| Which classes subclass one from Werkzeug? | 71,787 | 44,774 | 31,204 |
+| What do other repos use from ItsDangerous? | 50,589 | 30,875 | 34,175 |
+| What does Flask use from click? | 27,172 | 107,767 | 161,703 |
+| Who calls `soft_str()`? | 32,546 | 21,949 | 21,873 |
+| How does `flask run` start a server? | 87,799 | 88,143 | 77,543 |
+| **Average of the second five** | 53,978 | 58,702 | 65,300 |
+| **Average cost** | $0.075 | $0.068 | $0.069 |
+
+**Questions within one repo**, indexed without SCIP:
 
 | | Tokens, files | Tokens, graph | Cost, files | Cost, graph |
 |---|---|---|---|---|
 | Django 5.2 | 31,678 | 44,253 | $0.053 | $0.059 |
 | SpannerCG 0.1.19 | 83,776 | 82,714 | $0.108 | $0.093 |
 
+Answers were right almost everywhere, with or without the graph, so the difference is cost and not quality.
+
 What we take from this:
 
-- "Who uses this?" across repos is where the graph pays: about 45% fewer tokens, and one call instead of several searches.
-- It also works with nothing checked out, for about the same tokens overall as searching full checkouts.
-- "How does this work?" questions cost more tokens with the graph, not fewer.
-- The subclass question went badly because no tool lists everything that uses a repo, so the agent asked about classes one at a time.
-- These are small tests: five questions per set, one model, and mostly well-known projects.
+- "Who calls this?" across repos is where the graph pays, on small and large repos.
+- It works with nothing checked out. Plain file tools cannot do that at all, and it is the strongest reason to use this.
+- With every repo already on disk, a good model searching text does as well on changes.
+- Subclass questions go badly when the base is a whole family. Asking for subclasses of `Widget` does not include subclasses of Django's own `TextInput`, so the agent asks class by class.
+- "What does X use from Y?" is one text search when X is on disk. Uses that appear only in type hints can also be missing from the graph.
+- These are small tests: one model, three tries each, and well-known projects the model has seen before.
 
 The tests and every answer are in [`bench/`](bench). Run them on your own code before counting on savings.
 

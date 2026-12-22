@@ -87,21 +87,21 @@ function bindingsByFile(db, packages) {
   return files;
 }
 
-/** Does reference `name`, in a file with these bindings, mean `symbol` from the package? */
-export function refMatches(name, kind, symbol, bindings) {
+/** The symbol from the package that reference `name` stands for, or null. */
+export function refTarget(name, kind, bindings) {
   const at = Math.max(name.lastIndexOf('.'), name.lastIndexOf('::') + 1);
   if (at <= 0) {
-    if (bindings.names.has(name)) return bindings.names.get(name) === symbol;
+    if (bindings.names.has(name)) return bindings.names.get(name);
     // CodeGraph shortens `new lib.Thing()` to `Thing`, dropping the namespace.
-    return kind === 'instantiates' && name === symbol && bindings.namespaces.size > 0;
+    return kind === 'instantiates' && bindings.namespaces.size > 0 ? name : null;
   }
-  if (name.slice(at + 1) !== symbol) return false;
   const owner = name.slice(0, name[at] === ':' ? at - 1 : at);
-  for (const ns of bindings.namespaces) {
-    if (owner === ns || owner.startsWith(`${ns}.`) || owner.startsWith(`${ns}::`)) return true;
-  }
-  return bindings.names.has(owner);
+  const ours = bindings.names.has(owner) ||
+    [...bindings.namespaces].some((ns) => owner === ns || owner.startsWith(`${ns}.`) || owner.startsWith(`${ns}::`));
+  return ours ? name.slice(at + 1) : null;
 }
+
+export const refMatches = (name, kind, symbol, bindings) => refTarget(name, kind, bindings) === symbol;
 
 const MANAGER_LANG = { npm: 'js', python: 'python', gomod: 'go', cargo: 'rust' };
 
@@ -125,11 +125,12 @@ export function dependentFiles(consumer, packages) {
 }
 
 /**
- * Uses in `consumer` of `symbol`, which is defined by a repo providing `packages`.
- * `symbol` may name its owner, as in Ledger.add.
+ * Uses in `consumer` of symbols defined by a repo that provides `packages`.
+ * `symbol` narrows it to one, and may name its owner, as in Ledger.add.
+ * `defined` holds every name the repo defines; guesses outside it are dropped.
  */
-export function usagesIn(consumer, packages, symbol) {
-  const wanted = symbol.split(/\.|::|#/).filter(Boolean);
+export function usagesIn(consumer, packages, { symbol, defined }) {
+  const wanted = symbol?.split(/\.|::|#/).filter(Boolean) ?? [];
   const name = wanted.at(-1);
   const db = openReadOnly(path.join(consumer.root, DB_PATH));
   try {
@@ -139,16 +140,19 @@ export function usagesIn(consumer, packages, symbol) {
       if (!usages.has(key)) usages.set(key, use);
     };
     const exact = exactRefs(db, packages);
+    const imported = new Set();
     for (const r of exact ?? []) {
       const member = r.member.split('.');
-      if (member.at(-1) !== name || (wanted.length > 1 && member.length > 1 && member.at(-2) !== wanted.at(-2))) continue;
+      if (r.kind === 'imports') imported.add(`${r.file} ${member.at(-1)}`);
+      if (name && (member.at(-1) !== name || (wanted.length > 1 && member.length > 1 && member.at(-2) !== wanted.at(-2)))) continue;
       add({ file: r.file, line: r.line, kind: r.kind, from: r.from_name, member: r.member, exact: true });
     }
 
     // A compiler's answer for a name on a line, whatever it was, beats a guess.
     const answered = exact && db.prepare('SELECT 1 FROM graphcode_refs WHERE file = ? AND line = ? AND (text = ? OR member = ?) LIMIT 1');
-    const guess = (file, line, kind, from, text) => {
-      if (!answered?.get(file, line, text, name)) add({ file, line, kind, from, member: name, exact: false });
+    const guess = (file, line, kind, from, text, member) => {
+      if (name ? member !== name : !defined.has(member)) return;
+      if (!answered?.get(file, line, text, member)) add({ file, line, kind, from, member, exact: false });
     };
     const refs = db.prepare(`
       SELECT u.reference_name AS ref, u.reference_kind AS kind, u.line, n.name AS from_name, n.kind AS from_kind
@@ -156,13 +160,30 @@ export function usagesIn(consumer, packages, symbol) {
       WHERE u.file_path = ? AND u.reference_kind <> 'imports' ORDER BY u.line`);
     for (const [file, bindings] of bindingsByFile(db, packages)) {
       // An import can span lines, and the compiler reports the line of the name itself.
-      const imported = exact?.some((r) => r.file === file && r.kind === 'imports' && r.member === name);
-      for (const i of bindings.imports) if (!imported && i.originals.includes(name)) guess(file, i.line, 'imports', null, name);
+      for (const i of bindings.imports) {
+        for (const original of i.originals) if (!imported.has(`${file} ${original}`)) guess(file, i.line, 'imports', null, original, original);
+      }
       for (const r of refs.iterate(file)) {
-        if (refMatches(r.ref, r.kind, name, bindings)) guess(file, r.line, r.kind, r.from_kind === 'file' ? null : r.from_name, r.ref.split(/\.|::/).at(-1));
+        const member = refTarget(r.ref, r.kind, bindings);
+        if (member) guess(file, r.line, r.kind, r.from_kind === 'file' ? null : r.from_name, r.ref.split(/\.|::/).at(-1), member);
       }
     }
     return [...usages.values()].sort((a, b) => (a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1));
+  } finally {
+    db.close();
+  }
+}
+
+/** Classes in `consumer` that extend the class `name` in `file`, directly or not: a change to its base reaches them too. */
+export function descendantsOf(consumer, file, name) {
+  const db = openReadOnly(path.join(consumer.root, DB_PATH));
+  try {
+    return db.prepare(`
+      WITH RECURSIVE down(id, parent) AS (
+        SELECT id, NULL FROM nodes WHERE file_path = ? AND name = ? AND kind NOT IN ('file', 'import')
+        UNION SELECT e.source, e.target FROM edges e JOIN down d ON e.target = d.id WHERE e.kind IN ('extends', 'implements'))
+      SELECT DISTINCT n.file_path AS file, n.start_line AS line, n.name, p.name AS parent
+      FROM down d JOIN nodes n ON n.id = d.id JOIN nodes p ON p.id = d.parent ORDER BY file, line`).all(file, name);
   } finally {
     db.close();
   }

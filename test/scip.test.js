@@ -146,6 +146,43 @@ test('links between repos tell same-named methods apart', async () => {
   assert.match(await ask('total'), /main\.py:1 imports[\s\S]*main\.py:7 calls in run/);
 });
 
+test('one call lists everything other repos use, and every subclass', async () => {
+  const root = path.join(tmp, 'subs');
+  write(root, 'subs/__init__.py', '');
+  write(root, 'subs/a.py', `import lib.core
+from lib.core import Cart, total
+
+
+class Special(Cart):
+    pass
+
+
+class Extra(Special):
+    pass
+
+
+def go():
+    raise ValueError(lib.core.nonsense())
+`);
+  write(root, 'tests/test_a.py', 'from lib.core import Ledger\n\n\nclass FakeLedger(Ledger):\n    pass\n');
+  await cli('index', root, '--repo', 'subs');
+  const ask = (args) => callTool({ store }, 'cross_repo_usages', { repo: 'lib', ...args });
+
+  const subclasses = await ask({ kind: 'extends' });
+  assert.match(subclasses, /1 direct subclass.*1 more in tests/);
+  assert.match(subclasses, /a\.py:5 Special extends Cart/);
+  assert.match(subclasses, /a\.py:9 Extra extends Special, so indirectly Cart/);
+  assert.doesNotMatch(subclasses, /FakeLedger/);
+  assert.match(await ask({ kind: 'extends', include_tests: true }), /FakeLedger extends Ledger/);
+
+  const everything = await ask({});
+  assert.match(everything, /Files importing it: app 1, subs 1\./);
+  assert.match(everything, /^Ledger\.add \(1\): app app\/main\.py:5 calls in run$/m);
+  assert.match(everything, /^Cart \(1\): subs subs\/a\.py:5 extends in Special/m);
+  assert.doesNotMatch(everything, /nonsense|ValueError/, 'names lib does not define are not its symbols');
+  store.drop('subs');
+});
+
 test('files changed since the SCIP index was built keep their guessed links', async () => {
   const stale = path.join(tmp, 'stale.scip');
   fs.writeFileSync(stale, scip(lib, 'lib/core.py', [['def total', 'total', `${L}total().`, true]], { source: `# gone\n\n${LIB}` }));

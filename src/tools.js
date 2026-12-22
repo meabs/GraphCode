@@ -5,8 +5,8 @@ import { z } from 'zod';
 import path from 'node:path';
 import { DB_PATH, openReadOnly } from './bundle.js';
 import { runEngine } from './engine.js';
-import { dependentFiles, usagesIn } from './links.js';
-import { outline } from './outline.js';
+import { dependentFiles, descendantsOf, usagesIn } from './links.js';
+import { outline, TEST } from './outline.js';
 
 const repo = z.string().optional().describe('Repo id, e.g. acme/payments. Optional if there is only one, or a default is set.');
 const symbol = z.string().min(1).describe('Function, class or method name');
@@ -143,37 +143,78 @@ export const TOOLS = {
   },
 
   cross_repo_usages: {
-    description: 'Find where OTHER repos use a symbol from this repo, before changing a shared API. Leave symbol out to list dependent repos. JS/TS, Python, Go, Rust.',
-    input: { repo, symbol: symbol.optional().describe('Function, class, or Class.method'), limit: limit(50) },
+    description: 'Find where OTHER repos use this repo, before changing a shared API. With symbol: every use of it. Without: everything they use, in one call. kind narrows it, e.g. extends for all subclasses. JS/TS, Python, Go, Rust.',
+    input: {
+      repo,
+      symbol: symbol.optional().describe('Function, class, or Class.method. Leave out for everything.'),
+      kind: z.enum(['calls', 'extends', 'references', 'imports']).optional(),
+      include_tests: z.boolean().default(false).describe('Also list uses in tests, examples and docs'),
+      limit: limit(60),
+    },
     async run(ctx, a) {
       const target = resolveRepo(ctx, a.repo);
       const { packages } = target.meta;
       if (!packages.length) return `${target.id} has no package name that other repos could import, so cross-repo links are not available for it.`;
       const others = ctx.store.list().filter((r) => r.id !== target.id);
       const checked = `Checked ${others.length} other repo(s).`;
-      if (!a.symbol) {
-        const lines = others.map((r) => [r, dependentFiles(r, packages)]).filter(([, f]) => f.length)
-          .map(([r, f]) => `${snapshot(r)} ${f.length} file(s): ${f.slice(0, 5).join(', ')}${f.length > 5 ? ', ...' : ''}`);
-        return lines.length ? `Repos that import ${target.id}:\n${lines.join('\n')}` : `No other repo imports ${target.id}. ${checked}`;
-      }
-      const name = a.symbol.split(/\.|::/).at(-1);
+      const name = a.symbol?.split(/\.|::/).at(-1);
       const db = openReadOnly(path.join(target.root, DB_PATH));
       let defined;
       try {
-        defined = db.prepare("SELECT 1 FROM nodes WHERE name = ? AND kind NOT IN ('import', 'file') LIMIT 1").get(name);
+        defined = new Set(db.prepare("SELECT DISTINCT name FROM nodes WHERE kind NOT IN ('import', 'file')").all().map((r) => r.name));
       } finally {
         db.close();
       }
-      if (!defined) return `${target.id} does not define "${name}". Use search to find the right name.`;
-      const all = others.flatMap((r) => usagesIn(r, packages, a.symbol).map((u) => ({ ...u, repo: r })));
-      if (!all.length) return `No use of ${name} found outside ${target.id}. ${checked}`;
-      const repos = new Set(all.map((u) => u.repo.id)).size;
+      if (name && !defined.has(name)) return `${target.id} does not define "${name}". Use search to find the right name.`;
+
+      const kinds = { calls: ['calls', 'instantiates', 'decorates'], extends: ['extends', 'implements'] }[a.kind] ?? [a.kind];
+      const found = others.flatMap((r) => usagesIn(r, packages, { symbol: a.symbol, defined }).map((u) => ({ ...u, repo: r })))
+        .filter((u) => !a.kind || kinds.includes(u.kind));
+      const all = a.include_tests ? found : found.filter((u) => !TEST.test(u.file));
+      const hidden = found.length - all.length;
+      const notes = [checked];
+      if (hidden) notes.push(`${hidden} more in tests, examples or docs; set include_tests to list them.`);
+      const what = name ?? target.id;
+      if (!all.length) return `No ${a.kind ? `"${a.kind}" ` : ''}use of ${what} found outside ${target.id}. ${notes.join(' ')}`;
+
       const guessed = all.filter((u) => !u.exact).length;
       const mixed = guessed > 0 && guessed < all.length;
-      const lines = all.slice(0, a.limit).map((u) => `${u.repo.id} ${u.file}:${u.line} ${u.kind}${u.from ? ` in ${u.from}` : ''}${u.member !== name && u.exact ? ` [${u.member}]` : ''}${mixed && !u.exact ? ' (by name)' : ''}`);
-      if (all.length > a.limit) lines.push(`... ${all.length - a.limit} more; raise limit to see them`);
-      const basis = guessed === 0 ? 'All confirmed by a compiler index.' : guessed === all.length ? 'All matched by name, so check them.' : `${guessed} matched by name only, marked "(by name)".`;
-      return `${all.length} use(s) of ${name} in ${repos} repo(s). ${checked} ${basis}\n${lines.join('\n')}`;
+      notes.push(guessed === 0 ? 'All confirmed by a compiler index.' : mixed ? `${guessed} matched by name only, marked "(by name)".` : 'All matched by name, so check them.');
+      const mark = (u) => (mixed && !u.exact ? ' (by name)' : '');
+      const repos = new Set(all.map((u) => u.repo.id)).size;
+
+      let lines;
+      let unit = 'use(s)';
+      if (a.kind === 'extends') {
+        lines = all.flatMap((u) => [
+          `${u.repo.id} ${u.file}:${u.line} ${u.from ?? '(anonymous)'} extends ${u.member}${mark(u)}`,
+          ...(u.from ? descendantsOf(u.repo, u.file, u.from) : []).filter((d) => a.include_tests || !TEST.test(d.file))
+            .map((d) => `${u.repo.id} ${d.file}:${d.line} ${d.name} extends ${d.parent}, so indirectly ${u.member}${mark(u)}`),
+        ]);
+        lines = [...new Set(lines)];
+        unit = 'direct subclass(es)';
+      } else if (name) {
+        lines = all.map((u) => `${u.repo.id} ${u.file}:${u.line} ${u.kind}${u.from ? ` in ${u.from}` : ''}${u.member !== name ? ` [${u.member}]` : ''}${mark(u)}`);
+      } else {
+        // Everything: a line per symbol, most used first. Imports only matter if nothing else shows the use.
+        const PLACES = 4;
+        lines = [...Map.groupBy(all, (u) => u.member)].map(([member, uses]) => {
+          const real = uses.filter((u) => u.kind !== 'imports');
+          return [member, real.length ? real : uses];
+        }).sort((x, y) => y[1].length - x[1].length || (x[0] < y[0] ? -1 : 1)).map(([member, uses]) => {
+          const places = [...Map.groupBy(uses, (u) => `${u.repo.id} ${u.file}`)].map(([file, us]) => {
+            const shown = us.slice(0, 3).map((u) => `${u.line} ${u.kind}${u.from ? ` in ${u.from}` : ''}${mark(u)}`).join(', ');
+            return `${file}:${shown}${us.length > 3 ? `, +${us.length - 3}` : ''}`;
+          });
+          return `${member} (${uses.length}): ${places.slice(0, PLACES).join('; ')}${places.length > PLACES ? `; +${places.length - PLACES} files` : ''}`;
+        });
+        notes.push(`${lines.length} symbols, most used first.`);
+        const importers = others.map((r) => [r.id, dependentFiles(r, packages).filter((f) => a.include_tests || !TEST.test(f)).length]).filter(([, n]) => n);
+        notes.push(`Files importing it: ${importers.map(([id, n]) => `${id} ${n}`).join(', ')}.`);
+      }
+      const rest = lines.length - a.limit;
+      if (rest > 0) lines = [...lines.slice(0, a.limit), `... ${rest} more lines; raise limit to see them`];
+      return `${all.length} ${unit} of ${what} in ${repos} repo(s). ${notes.join(' ')}\n${lines.join('\n')}`;
     },
   },
 };

@@ -1,10 +1,10 @@
 // A/B test: the same questions to the same model, with plain file tools only,
 // and with GraphCode added. Uses your Claude Code login, so it spends real usage.
-//   node bench/run.mjs <django|spannercg|multi> <checkout> <store dir> [trials] [model]
+//   node bench/run.mjs <django|spannercg|multi|multi2|big> <checkout> <store dir> [trials] [model]
 // Index the checkout into its own store first. The model has seen Django in
 // training, so it can guess names; SpannerCG is newer than its training data.
-// "multi" asks questions that span repos. Its checkout is a folder holding all of
-// them side by side, and it adds a third arm that has the graph but no checkout.
+// "multi", "multi2" and "big" ask questions that span repos. Their checkout is a folder holding all of
+// them side by side, and they add a third arm that has the graph but no checkout.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const [set, checkout, store, trials = '2', model = 'claude-sonnet-5-6'] = process.argv.slice(2);
-if (!checkout || !store || !['django', 'spannercg', 'multi'].includes(set)) throw new Error('Usage: node bench/run.mjs <django|spannercg|multi> <checkout> <store dir> [trials] [model]');
+if (!checkout || !store || !['django', 'spannercg', 'multi', 'multi2', 'big'].includes(set)) throw new Error('Usage: node bench/run.mjs <django|spannercg|multi|multi2|big> <checkout> <store dir> [trials] [model]');
 const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
 // Whole names, except that sync_do_join counts for do_join.
@@ -42,6 +42,26 @@ const QUESTIONS = { django: [
     expect: [/get_or_select_template/, /_render\b/, /root_render_func/, /\bescape\b/, /concat|Markup\b/] },
   { id: 'session-flow', ask: 'How does flask-login get the user id back from the session cookie, down to the signature check in itsdangerous? Name the functions and classes in each repo.',
     expect: [/_load_user/, /open_session/, /SecureCookieSessionInterface/, /get_signing_serializer/, /\bunsign\b/, /verify_signature/] },
+], multi2: [
+  { id: 'werkzeug-subclasses', ask: 'I am changing constructors in the werkzeug repo. Which classes in the other repos subclass a werkzeug class, outside tests and examples? Give repo, class and the werkzeug class.',
+    expect: names('SecureCookieSession EnvironBuilder FlaskClient Request Response') },
+  { id: 'itsdangerous-surface', ask: 'We are planning a breaking release of the itsdangerous repo. Which of its classes, methods and functions do the other repos use outside tests, and where?',
+    expect: names('URLSafeTimedSerializer BadSignature dumps loads') },
+  { id: 'click-surface', ask: 'Which functions and classes from the click repo does the flask repo use, outside tests and examples? List them all.',
+    expect: names('BadParameter Choice CliRunner Command Context Group Option ParamType Parameter ParameterSource Path Result UsageError command echo make_pass_decorator option pass_context secho') },
+  { id: 'soft-str-callers', ask: 'I want to change what soft_str() in the markupsafe repo returns. Which functions outside markupsafe call it, in non-test code? Give repo, file and function.',
+    expect: names('do_capitalize do_center do_format do_lower do_replace do_title do_trim do_upper do_wordcount do_join') },
+  { id: 'run-flow', ask: 'What happens between typing "flask run" and the development server accepting requests, across the flask, click and werkzeug repos? Name the functions and classes.',
+    expect: names('FlaskGroup ScriptInfo run_command load_app run_simple make_server serve_forever') },
+], big: [
+  { id: 'get-page-callers', ask: 'I want to rename Paginator.get_page in the django repo. Which non-test code in the django and wagtail repos calls it? Give repo, file and method.',
+    expect: [/history_view/, /paginate_queryset|generic\/base\.py/, /views\/chooser\.py/, /views\/workflows\.py/] },
+  { id: 'widget-subclasses', ask: 'I am changing the form widgets in the django repo. Which classes in the wagtail repo directly subclass a django form widget, outside tests? Give file and class.',
+    expect: names('AdminDateInput AdminDateTimeInput AdminTimeInput SlugInput DraftailRichTextArea TableInput SwitchInput BaseChooser AdminAutoHeightTextInput FilteredSelect SelectWithDisabledOptions CheckboxSelectMultiple BooleanRadioSelect BlockWidget APIBlockWidget CheckboxSelectMultipleWithDisabledOptions') },
+  { id: 'list-querysets', ask: 'Which get_queryset() methods in the wagtail repo override, for some class, the one that MultipleObjectMixin defines in the django repo? Give file and class.',
+    expect: names('Index BaseListingView UsageView SearchView AgingPagesView LockedPagesView PageTypesUsageReportView WorkflowTasksView WorkflowView TaskIndex ModelIndexView IndexView TokenManagementQuerysetMixin') },
+  { id: 'page-request', ask: 'A visitor requests a Wagtail page. Which functions and classes run, across the django and wagtail repos, from the WSGI handler to the rendered template? Name them.',
+    expect: [/WSGIHandler/, /_get_response/, /\bserve\b/, /route_for_request|find_for_request/, /\broute\b/, /TemplateResponse/, /get_template\b/, /get_context\b/] },
 ], spannercg: [
   { id: 'push', ask: 'How does this code publish a repo graph to Spanner incrementally: how does it decide what changed, and write it? Name the functions.',
     expect: [/pushGraphToSpanner/, /computePushDiff/, /computeFingerprint/, /pushFileSlabs/, /restoreIncomingEdges/] },
@@ -62,7 +82,7 @@ const ARMS = {
   files: [],
   graph: ['--mcp-config', mcp, '--allowedTools', 'mcp__graphcode'],
 };
-if (set === 'multi') ARMS.remote = ARMS.graph;
+if (/^(multi|big)/.test(set)) ARMS.remote = ARMS.graph;
 const nowhere = fs.mkdtempSync(path.join(os.tmpdir(), 'graphcode-bench-'));
 
 const exec = promisify(execFile);
