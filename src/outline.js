@@ -9,7 +9,8 @@ const STOP = new Set(`a an and any are as at be been before by can code do does 
 for from function functions get gets go happen happens has have how i if in into is it its list make me method methods
 my name names of on or out result run set show that the their them then there this to up use used uses using via want
 was we what when where which who why will with work works`.split(/\s+/));
-const TEST = /(^|\/)(tests?|__tests__|specs?|examples?|fixtures|docs)\/|(^|[/._-])(test|spec)[._-]|[._-](test|spec)\.\w+$/i;
+/** Tests, examples and docs, as opposed to the code a repo ships. */
+export const TEST = /(^|\/)(tests?|__tests__|specs?|examples?|fixtures|docs)\/|(^|[/._-])(test|spec)[._-]|[._-](test|spec)\.\w+$/i;
 
 export function splitWords(text) {
   return text.replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')

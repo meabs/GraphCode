@@ -9,6 +9,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { ENGINE_VERSION } from './engine.js';
+import { applyScip } from './overlay.js';
 import { assertRepoId, detectPackages, gitInfo } from './repo.js';
 
 export const DB_PATH = path.join('.codegraph', 'codegraph.db');
@@ -29,7 +30,7 @@ export function safeJoin(root, rel) {
   return full;
 }
 
-export async function createBundle(root, repoId, outFile) {
+export async function createBundle(root, repoId, outFile, { scip = [] } = {}) {
   assertRepoId(repoId);
   const tmpDb = `${outFile}.db`;
   const source = openReadOnly(path.join(root, DB_PATH));
@@ -55,6 +56,9 @@ export async function createBundle(root, repoId, outFile) {
       if (!real.startsWith(realRoot + path.sep)) continue;
       insert.run(row.path, Math.trunc(row.modified_at), fs.readFileSync(real));
     }
+    const packages = detectPackages(root, rows.map((r) => r.path));
+    // This edits our copy of the database, so the repo's own index stays as CodeGraph made it.
+    const exact = scip.length ? applyScip(db, root, scip, packages) : null;
     const languages = {};
     for (const r of rows) languages[r.language] = (languages[r.language] ?? 0) + 1;
     meta = {
@@ -67,7 +71,8 @@ export async function createBundle(root, repoId, outFile) {
       symbols: db.prepare("SELECT count(*) n FROM nodes WHERE kind NOT IN ('file', 'import')").get().n,
       edges: db.prepare('SELECT count(*) n FROM edges').get().n,
       languages: Object.entries(languages).sort((a, b) => b[1] - a[1]).map(([l]) => l),
-      packages: detectPackages(root, rows.map((r) => r.path)),
+      packages,
+      exact: exact && { files: exact.files, added: exact.added, removed: exact.removed, stale: exact.stale.length },
     };
     db.prepare('INSERT INTO graphcode_meta VALUES (?)').run(JSON.stringify(meta));
     db.exec('COMMIT');

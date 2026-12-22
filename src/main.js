@@ -16,6 +16,7 @@ const HELP = `graphcode ${VERSION}: a shared code graph for AI agents, on plain 
 Build the graph
   graphcode index [path]              index a repo, or update it, and publish it
   graphcode repos                     list published repos
+      --scip <file>                   use a compiler index for exact links (repeatable)
   graphcode drop <repo>               remove a repo from the store
 
 Ask it something
@@ -25,7 +26,9 @@ Ask it something
   graphcode callers|callees|impact <name>
   graphcode read <file>               a file from a published repo
   graphcode tests <file...>           tests affected by changing these files
-  graphcode usages [name]             where other repos use this repo's symbols
+  graphcode usages [name]             where other repos use this symbol, or anything here
+      --kind extends|calls|...        only this kind of use
+      --tests                         include tests, examples and docs
 
 Serve it to agents (MCP)
   graphcode mcp                       over stdio, for this machine
@@ -45,6 +48,7 @@ Tokens come from the environment: GRAPHCODE_READ_TOKEN, GRAPHCODE_PUBLISH_TOKEN.
 
 async function index(root, opts) {
   root = path.resolve(root);
+  for (const file of opts.scip) if (!fs.existsSync(file)) throw new Error(`No SCIP index at ${file}`);
   if (!fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`${root} is not a folder`);
   const config = readConfig(root);
   const repoId = assertRepoId(opts.repo ?? config.repoId ?? defaultRepoId(root));
@@ -56,7 +60,10 @@ async function index(root, opts) {
   let meta;
   try {
     const bundle = path.join(tmp, 'bundle.gz');
-    await createBundle(root, repoId, bundle);
+    const built = await createBundle(root, repoId, bundle, { scip: opts.scip });
+    if (built.exact && !built.exact.files) {
+      throw new Error('Nothing published: the SCIP index matches no indexed file. Rebuild it from this version of the repo.');
+    }
     meta = opts.server ? await publishRemote(opts.server, repoId, bundle) : await opts.store.publish(repoId, bundle);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -66,13 +73,19 @@ async function index(root, opts) {
     console.log(`Wrote ${CONFIG_FILE}. Commit it so agents know which repo this is.`);
   }
   console.log(`Published ${repoId} to ${opts.server ?? opts.store.dir}: ${meta.files} files, ${meta.symbols} symbols, ${meta.edges} relationships.`);
+  if (meta.exact) {
+    const { files, added, removed, stale } = meta.exact;
+    console.log(`Exact links in ${files} of ${meta.files} files: ${added} links added, ${removed} wrong links removed.`);
+    if (stale) console.log(`${stale} file(s) changed since the SCIP index was built, so their links are still name-based. Rebuild it to include them.`);
+  }
 }
 
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      repo: { type: 'string' }, store: { type: 'string' }, server: { type: 'string' },
+      kind: { type: 'string' }, tests: { type: 'boolean' },
+      scip: { type: 'string', multiple: true }, repo: { type: 'string' }, store: { type: 'string' }, server: { type: 'string' },
       source: { type: 'boolean' }, file: { type: 'string' }, depth: { type: 'string' }, host: { type: 'string' }, port: { type: 'string' },
       help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
     },
@@ -92,7 +105,7 @@ async function main() {
   };
 
   switch (command) {
-    case 'index': return index(rest[0] ?? '.', { repo: values.repo, store, server });
+    case 'index': return index(rest[0] ?? '.', { repo: values.repo, store, server, scip: (values.scip ?? []).map((f) => path.resolve(f)) });
     case 'repos': return ask('list_repos', {});
     case 'drop': {
       const id = assertRepoId(need('repo'));
@@ -107,7 +120,7 @@ async function main() {
     case 'callers': case 'callees': case 'impact':
       return ask('trace', { symbol: need('name'), direction: command, repo: here(), file: values.file, depth: values.depth && Number(values.depth) });
     case 'tests': need('file'); return ask('affected_tests', { files: rest, repo: here() });
-    case 'usages': return ask('cross_repo_usages', { symbol: rest[0], repo: here() });
+    case 'usages': return ask('cross_repo_usages', { symbol: rest[0], repo: here(), kind: values.kind, include_tests: values.tests });
     case 'mcp': return serveStdio({ store, defaultRepo: here() });
     case 'serve': {
       const host = values.host ?? '127.0.0.1';
